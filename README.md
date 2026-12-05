@@ -112,6 +112,7 @@ Read [FAQs](./Manual/) and avoid asking any questions. No support is provided fo
 | `-igfxvesa` 		  | N/A 	| Disable Intel Graphics acceleration 	|
 | `igfxagdc=0` 		  | `disable-agdc` property on IGPU 	| Disable AGDC 	|
 | `igfxfcms=1` 		  | `complete-modeset` property on IGPU 	| Force complete modeset on Skylake or Apple firmwares 	|
+| `igfxhswpf=1` 	  | N/A 	| Force panel fitter modeset on Haswell when the display is garbled on startup 	|
 | `igfxfcmsfbs=` 	  | `complete-modeset-framebuffers` property on IGPU 	| Specify indices of connectors for which complete modeset must be enforced. Each index is a byte in a 64-bit word; for example, value `0x010203` specifies connectors 1, 2, 3. If a connector is not in the list, the driver's logic is used to determine whether complete modeset is needed. Pass `-1` to disable.  	|
 | `igfxframe=frame` | `AAPL,ig-platform-id` or `AAPL,snb-platform-id` property on IGPU 	| Inject a dedicated framebuffer identifier into IGPU (only for TESTING purposes) 	|
 | `igfxfw=2` 		    | `igfxfw` property on IGPU 	| Force loading of Apple GuC firmware 	|
