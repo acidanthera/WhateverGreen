@@ -285,6 +285,18 @@ private:
 	 */
 	static bool wrapParamsPFCompare(void *that, void *framebuffer, void *params, void *oldParams);
 
+	bool haswellBacklightWake {false};
+	uint32_t haswellBacklightControl {0};
+	uint32_t haswellBacklightLevel {0};
+	uint32_t haswellCpuBacklightControl {0};
+	uint32_t haswellCpuBacklightLevel {0};
+	uint32_t haswellPanelPowerControl {0};
+	uint32_t haswellPanelPowerOnDelays {0};
+	uint32_t haswellPanelPowerOffDelays {0};
+	uint32_t haswellPanelPowerDivisor {0};
+	void (*orgFramebufferSetPowerState)(void *that, uint32_t powerState) {nullptr};
+	static void wrapFramebufferSetPowerState(void *that, uint32_t powerState);
+
 	/**
 	 *  Set to true to disable Metal support
 	 */

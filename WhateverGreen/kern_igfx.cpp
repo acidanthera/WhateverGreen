@@ -216,6 +216,13 @@ void IGFX::processKernel(KernelPatcher &patcher, DeviceInfo *info) {
 			info->videoBuiltin->setProperty("AAPL00,DualLink", dualLinkBytes, sizeof(dualLinkBytes));
 		}
 		
+		haswellBacklightWake = cpuGeneration == CPUInfo::CpuGeneration::Haswell && checkKernelArgument("igfxhswbl");
+		if (haswellBacklightWake) {
+			modFramebufferControllerAccessSupport.enabled = true;
+			modMMIORegistersReadSupport.enabled = true;
+			modMMIORegistersWriteSupport.enabled = true;
+		}
+
 		// Note that the order does matter
 		// We first iterate through each submodule and redirect the request
 		for (auto submodule : submodules)
@@ -236,7 +243,7 @@ void IGFX::processKernel(KernelPatcher &patcher, DeviceInfo *info) {
 		
 		// Ideally, we could get rid of these two lambda expressions
 		auto requiresFramebufferPatches = [this]() {
-			if (applyFramebufferPatch || hdmiAutopatch)
+			if (applyFramebufferPatch || hdmiAutopatch || haswellBacklightWake)
 				return true;
 			if (dumpFramebufferToDisk || dumpPlatformTable)
 				return true;
@@ -336,6 +343,13 @@ bool IGFX::processKext(KernelPatcher &patcher, size_t index, mach_vm_address_t a
 				patcher.clearError();
 			}
 		}
+		if (haswellBacklightWake) {
+			KernelPatcher::RouteRequest request("__ZN21AppleIntelFramebuffer15doSetPowerStateEj", wrapFramebufferSetPowerState, orgFramebufferSetPowerState);
+			if (!patcher.routeMultiple(index, &request, 1, address, size)) {
+				SYSLOG("igfx", "failed to route framebuffer doSetPowerState for Haswell panel power restore");
+				patcher.clearError();
+			}
+		}
 		
 		// Note that the order is reversed at this stage
 		// We first process shared submodules
@@ -401,6 +415,66 @@ bool IGFX::processKext(KernelPatcher &patcher, size_t index, mach_vm_address_t a
 
 bool IGFX::wrapParamsPFCompare(void *that, void *framebuffer, void *params, void *oldParams) {
 	return false;
+}
+
+void IGFX::wrapFramebufferSetPowerState(void *that, uint32_t powerState) {
+	bool internal = reinterpret_cast<IORegistryEntry *>(that)->getProperty("built-in") != nullptr;
+	void *controller = nullptr;
+	if (internal && callbackIGFX->modMMIORegistersReadSupport.orgReadRegister32 &&
+		callbackIGFX->modMMIORegistersWriteSupport.orgWriteRegister32)
+		controller = callbackIGFX->defaultController();
+	if (controller) {
+		uint32_t levW = callbackIGFX->readRegister32(controller, 0xC8250);
+		uint32_t levX = callbackIGFX->readRegister32(controller, 0xC8254);
+		uint32_t lev2 = callbackIGFX->readRegister32(controller, 0x48250);
+		uint32_t levL = callbackIGFX->readRegister32(controller, 0x48254);
+		uint32_t ppControl = callbackIGFX->readRegister32(controller, 0xC7204);
+		if (levW != 0xFFFFFFFF && (levW & 0x80000000) != 0)
+			callbackIGFX->haswellBacklightControl = levW;
+		if (levX != 0xFFFFFFFF && (levX & 0xFFFF) != 0)
+			callbackIGFX->haswellBacklightLevel = levX;
+		if (lev2 != 0xFFFFFFFF && levL != 0) {
+			callbackIGFX->haswellCpuBacklightControl = lev2;
+			callbackIGFX->haswellCpuBacklightLevel = levL;
+		}
+		if (ppControl != 0xFFFFFFFF && (ppControl & 0x1) != 0) {
+			callbackIGFX->haswellPanelPowerControl = ppControl;
+			callbackIGFX->haswellPanelPowerOnDelays = callbackIGFX->readRegister32(controller, 0xC7208);
+			callbackIGFX->haswellPanelPowerOffDelays = callbackIGFX->readRegister32(controller, 0xC720C);
+			callbackIGFX->haswellPanelPowerDivisor = callbackIGFX->readRegister32(controller, 0xC7210);
+		}
+	}
+	callbackIGFX->orgFramebufferSetPowerState(that, powerState);
+	if (powerState == 2 && controller) {
+		uint32_t levW = callbackIGFX->readRegister32(controller, 0xC8250);
+		uint32_t levX = callbackIGFX->readRegister32(controller, 0xC8254);
+		uint32_t lev2 = callbackIGFX->readRegister32(controller, 0x48250);
+		uint32_t levL = callbackIGFX->readRegister32(controller, 0x48254);
+		uint32_t ppControl = callbackIGFX->readRegister32(controller, 0xC7204);
+		if (levW != 0xFFFFFFFF && levX != 0xFFFFFFFF && ppControl != 0xFFFFFFFF) {
+			if (callbackIGFX->haswellPanelPowerControl != 0 &&
+				(ppControl & 0xFFFF) != (callbackIGFX->haswellPanelPowerControl & 0xFFFF)) {
+				callbackIGFX->writeRegister32(controller, 0xC7208, callbackIGFX->haswellPanelPowerOnDelays);
+				callbackIGFX->writeRegister32(controller, 0xC720C, callbackIGFX->haswellPanelPowerOffDelays);
+				callbackIGFX->writeRegister32(controller, 0xC7210, callbackIGFX->haswellPanelPowerDivisor);
+				callbackIGFX->writeRegister32(controller, 0xC7204, 0xABCD0000 | (callbackIGFX->haswellPanelPowerControl & 0xFFFF));
+			}
+			if ((levX & 0xFFFF) == 0 && callbackIGFX->haswellBacklightLevel != 0) {
+				uint32_t restored = (levX & 0xFFFF0000) | (callbackIGFX->haswellBacklightLevel & 0xFFFF);
+				if ((levX & 0xFFFF0000) == 0)
+					restored = callbackIGFX->haswellBacklightLevel;
+				callbackIGFX->writeRegister32(controller, 0xC8254, restored);
+			}
+			if (callbackIGFX->haswellBacklightControl != 0 && levW != callbackIGFX->haswellBacklightControl)
+				callbackIGFX->writeRegister32(controller, 0xC8250, callbackIGFX->haswellBacklightControl);
+			if (lev2 != 0xFFFFFFFF && callbackIGFX->haswellCpuBacklightLevel != 0 &&
+				(levL == 0 || lev2 != callbackIGFX->haswellCpuBacklightControl)) {
+				callbackIGFX->writeRegister32(controller, 0x48254, callbackIGFX->haswellCpuBacklightLevel);
+				callbackIGFX->writeRegister32(controller, 0x48250, callbackIGFX->haswellCpuBacklightControl);
+			}
+			DBGLOG("igfx", "restored Haswell panel power and backlight");
+		}
+	}
 }
 
 // MARK: - Global Framebuffer Controller Access Support
