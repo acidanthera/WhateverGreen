@@ -1,5 +1,8 @@
  WhateverGreen Changelog
 =======================
+#### v1.7.2
+- Added force modeset for eDP displays on Haswell via igfxhswpf=1, thx @Ampernic
+
 #### v1.7.1
 - Added support for routing IOReg getProperty in other kexts
 
