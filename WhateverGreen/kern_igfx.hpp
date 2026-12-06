@@ -281,6 +281,11 @@ private:
 	mach_vm_address_t orgTrainFDI {};
 
 	/**
+	 *  Haswell panel fitter comparison wrapper
+	 */
+	static bool wrapParamsPFCompare(void *that, void *framebuffer, void *params, void *oldParams);
+
+	/**
 	 *  Set to true to disable Metal support
 	 */
 	bool forceOpenGL {false};
