@@ -31,6 +31,10 @@
  *  - When it is the last online display in radhdmipwr=1, the link stays attached while off
  *    so macOS does not drop to zero displays, and is run through a brief hot plug relink
  *    once the display reports power on again.
+ *  - An HDMI display already powered off at boot is hidden from its first link detection and
+ *    probed asynchronously with DDC/CI, so it is never published to WindowServer just to be
+ *    detached later (which causes a display reconfiguration and a brief black flash). If the
+ *    probe does not clearly report power off, the link is shown normally.
  *  Failing HDCP and AGDC I2C transfers are additionally rate limited.
  *
  *  Only exported AMDRadeonX6000Framebuffer methods are used: link state comes from AmdLink,
@@ -114,6 +118,7 @@ private:
 	static constexpr uint32_t ConfirmDelayMs   = 150;
 	static constexpr uint32_t FastProbeMs      = 150;
 	static constexpr uint32_t RelinkHoldMs     = 1500;
+	static constexpr uint32_t BootProbeTimeoutMs = 2000;
 	static constexpr uint64_t SettleMs         = 8000;
 	static constexpr uint64_t BreakerWindowMs  = 300;
 	static constexpr uint64_t BreakerTripMs    = 1500;
@@ -157,12 +162,18 @@ private:
 		bool poweredOff {false};
 		bool forcedOffline {false};
 		bool mccsVerified {false};
+		bool bootHideTried {false};
+		bool bootProbe {false};
+		bool bootHidden {false};
+		bool bootProbeConfirmed {false};
 		bool pendingRead {false};
 		uint32_t offStreak {0};
 		uint32_t probeFailures {0};
 		uint64_t nextProbeMs {0};
 		uint64_t settleUntilMs {0};
 		uint64_t relinkAtMs {0};
+		uint64_t bootProbeDeadlineMs {0};
+		uint64_t bootNextProbeMs {0};
 	};
 
 	/**
@@ -208,6 +219,7 @@ private:
 	bool controllerSleeping {false};
 	void *interruptManager {nullptr};
 	IOTimerEventSource *pollTimer {nullptr};
+	uint64_t timerDeadlineMs {0};
 
 	/**
 	 *  Timestamps
@@ -293,11 +305,13 @@ private:
 	PowerMode readPowerModeReply(uint32_t linkIndex, void *link, uint8_t &value);
 	bool anyFramebufferAwakeLocked() const;
 	uint32_t countOtherOnlineLinksLocked(uint32_t linkIndex) const;
+	uint32_t countPendingBootLinksLocked(uint32_t linkIndex) const;
 	void scheduleNextPoll(uint32_t delayMs);
 	static void resetDdcStateLocked(TrackedLink &lk);
 	static bool recordProbeFailureLocked(TrackedLink &lk, uint64_t now);
 	void resetBreakersLocked();
 	void setLinkOffline(uint32_t linkIndex, bool offline, uint64_t relinkAtMs = 0);
+	void pollBootProbe(uint64_t t, uint32_t &nextDelayMs);
 	void poll();
 	Breaker *hdcpBreakerForLocked(void *proxy);
 	static bool breakerAllowsLocked(const Breaker &breaker, uint64_t now);

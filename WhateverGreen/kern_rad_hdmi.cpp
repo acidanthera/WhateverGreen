@@ -226,20 +226,62 @@ uint32_t RADHdmiPower::countOtherOnlineLinksLocked(uint32_t linkIndex) const {
 	return count;
 }
 
+uint32_t RADHdmiPower::countPendingBootLinksLocked(uint32_t linkIndex) const {
+	uint32_t count = 0;
+	for (uint32_t i = 0; i < MaxLinks; i++)
+		if (i != linkIndex && links[i].link && links[i].bootProbe && !links[i].bootProbeConfirmed)
+			count++;
+	return count;
+}
+
 void RADHdmiPower::scheduleNextPoll(uint32_t delayMs) {
-	IOTimerEventSource *timer = nullptr;
+	uint64_t now = nowMs();
+	uint64_t target = now + delayMs;
+
 	IOSimpleLockLock(stateLock);
-	if (active && !multipleControllers && !controllerSleeping)
-		timer = pollTimer;
+	// Never move an already scheduled, earlier wakeup further out. This can happen when a
+	// second link enters boot hidden detection while another link is awaiting its DDC reply.
+	if (timerDeadlineMs != 0 && timerDeadlineMs > now && timerDeadlineMs <= target) {
+		IOSimpleLockUnlock(stateLock);
+		return;
+	}
+	timerDeadlineMs = target;
 	IOSimpleLockUnlock(stateLock);
 
-	if (timer)
-		timer->setTimeoutMS(delayMs);
+	for (uint32_t tries = 0; tries < 4; tries++) {
+		uint64_t wakeAt = 0;
+		IOTimerEventSource *timer = nullptr;
+		IOSimpleLockLock(stateLock);
+		if (active && !multipleControllers && !controllerSleeping && pollTimer) {
+			wakeAt = timerDeadlineMs;
+			timer = pollTimer;
+		}
+		IOSimpleLockUnlock(stateLock);
+		if (!timer)
+			return;
+
+		uint64_t n = nowMs();
+		uint64_t wait = wakeAt > n ? wakeAt - n : 1;
+		if (wait > 0xFFFFFFFFULL)
+			wait = 0xFFFFFFFFULL;
+		timer->setTimeoutMS(static_cast<uint32_t>(wait));
+
+		IOSimpleLockLock(stateLock);
+		bool unchanged = timerDeadlineMs == wakeAt;
+		IOSimpleLockUnlock(stateLock);
+		if (unchanged)
+			break;
+	}
 }
 
 void RADHdmiPower::resetDdcStateLocked(TrackedLink &lk) {
 	lk.poweredOff = false;
 	lk.mccsVerified = false;
+	lk.bootProbe = false;
+	lk.bootHidden = false;
+	lk.bootProbeConfirmed = false;
+	lk.bootProbeDeadlineMs = 0;
+	lk.bootNextProbeMs = 0;
 	lk.offStreak = 0;
 	lk.pendingRead = false;
 	lk.probeFailures = 0;
@@ -293,11 +335,217 @@ void RADHdmiPower::setLinkOffline(uint32_t linkIndex, bool offline, uint64_t rel
 		FunctionCast(wrapHandleHotPlug, orgHandleHotPlug)(mgr, hpdSource, DetectReasonHotplug);
 }
 
+void RADHdmiPower::pollBootProbe(uint64_t t, uint32_t &nextDelayMs) {
+	for (uint32_t i = 0; i < MaxLinks; i++) {
+		auto &lk = links[i];
+		void *link = nullptr;
+		bool confirmed = false;
+		bool pendingRead = false;
+		uint64_t deadlineMs = 0;
+		uint64_t nextProbeMs = 0;
+
+		IOSimpleLockLock(stateLock);
+		if (lk.link && lk.bootProbe && lk.bootHidden) {
+			link = lk.link;
+			confirmed = lk.bootProbeConfirmed;
+			pendingRead = lk.pendingRead;
+			deadlineMs = lk.bootProbeDeadlineMs;
+			nextProbeMs = lk.bootNextProbeMs;
+		}
+		IOSimpleLockUnlock(stateLock);
+
+		if (!link)
+			continue;
+
+		// Cable unplugged or HPD pulsed while hidden: hand the link back for native handling.
+		if (!orgLinkGetHpdState(link)) {
+			bool released = false;
+			IOSimpleLockLock(stateLock);
+			if (lk.link == link && lk.bootProbe) {
+				lk.forcedOffline = false;
+				resetDdcStateLocked(lk);
+				released = true;
+			}
+			IOSimpleLockUnlock(stateLock);
+			if (released)
+				SYSLOG("rad", "radhdmipwr: link %u HPD deasserted while hidden, releasing", i);
+			continue;
+		}
+
+		if (confirmed) {
+			// Confirmed powered off at boot: keep watching it until boot grace ends, so a display
+			// that finishes bringing up after our first probe still gets attached in time.
+			if (!pendingRead) {
+				if (nextProbeMs != 0 && t < nextProbeMs) {
+					nextDelayMs = min(nextDelayMs, static_cast<uint32_t>(nextProbeMs - t));
+					continue;
+				}
+				IOReturn ret = sendPowerModeRequest(i, link);
+				bool scheduled = false;
+				IOSimpleLockLock(stateLock);
+				if (lk.link == link && lk.bootProbe && lk.bootProbeConfirmed) {
+					if (ret == kIOReturnSuccess) {
+						lk.pendingRead = true;
+						lk.bootNextProbeMs = 0;
+						scheduled = true;
+					} else {
+						lk.bootNextProbeMs = t + PollIntervalMs;
+					}
+				}
+				IOSimpleLockUnlock(stateLock);
+				nextDelayMs = min(nextDelayMs, scheduled ? MccsReadDelayMs : PollIntervalMs);
+			} else {
+				uint8_t value = 0;
+				auto power = readPowerModeReply(i, link, value);
+				bool attach = false;
+				IOSimpleLockLock(stateLock);
+				if (lk.link == link && lk.bootProbe && lk.bootProbeConfirmed) {
+					lk.pendingRead = false;
+					lk.bootNextProbeMs = t + PollIntervalMs;
+					if (power == PowerMode::On) {
+						lk.bootProbe = false;
+						lk.bootHidden = false;
+						lk.bootProbeConfirmed = false;
+						lk.bootProbeDeadlineMs = 0;
+						lk.bootNextProbeMs = 0;
+						lk.mccsVerified = true;
+						lk.offStreak = 0;
+						lk.forcedOffline = false;
+						attach = true;
+					}
+				}
+				IOSimpleLockUnlock(stateLock);
+				if (attach) {
+					SYSLOG("rad", "radhdmipwr: link %u display powered on, attaching", i);
+					setLinkOffline(i, false);
+				}
+				nextDelayMs = min(nextDelayMs, PollIntervalMs);
+			}
+			continue;
+		}
+
+		if (!pendingRead) {
+			if (nextProbeMs != 0 && t < nextProbeMs) {
+				nextDelayMs = min(nextDelayMs, static_cast<uint32_t>(nextProbeMs - t));
+				continue;
+			}
+			if (deadlineMs != 0 && t >= deadlineMs) {
+				bool attach = false;
+				IOSimpleLockLock(stateLock);
+				if (lk.link == link && lk.bootProbe && !lk.bootProbeConfirmed) {
+					lk.bootProbe = false;
+					lk.bootHidden = false;
+					lk.bootProbeDeadlineMs = 0;
+					lk.bootNextProbeMs = 0;
+					lk.offStreak = 0;
+					lk.pendingRead = false;
+					lk.forcedOffline = false;
+					attach = true;
+				}
+				IOSimpleLockUnlock(stateLock);
+				if (attach) {
+					SYSLOG("rad", "radhdmipwr: link %u boot DDC/CI probe timed out, showing link", i);
+					setLinkOffline(i, false);
+				}
+				continue;
+			}
+
+			IOReturn ret = sendPowerModeRequest(i, link);
+			bool scheduled = false;
+			IOSimpleLockLock(stateLock);
+			if (lk.link == link && lk.bootProbe && !lk.bootProbeConfirmed) {
+				if (lk.bootProbeDeadlineMs == 0)
+					lk.bootProbeDeadlineMs = t + BootProbeTimeoutMs;
+				if (ret == kIOReturnSuccess) {
+					lk.pendingRead = true;
+					lk.bootNextProbeMs = 0;
+					scheduled = true;
+				} else {
+					lk.bootNextProbeMs = t + FastProbeMs;
+				}
+			}
+			IOSimpleLockUnlock(stateLock);
+			nextDelayMs = min(nextDelayMs, scheduled ? MccsReadDelayMs : FastProbeMs);
+			continue;
+		}
+
+		uint8_t value = 0;
+		auto power = readPowerModeReply(i, link, value);
+		bool attach = false;
+		bool hiddenConfirmed = false;
+		bool timedOut = false;
+		IOSimpleLockLock(stateLock);
+		if (lk.link == link && lk.bootProbe && !lk.bootProbeConfirmed) {
+			lk.pendingRead = false;
+			if (power == PowerMode::On) {
+				lk.bootProbe = false;
+				lk.bootHidden = false;
+				lk.bootProbeDeadlineMs = 0;
+				lk.bootNextProbeMs = 0;
+				lk.mccsVerified = true;
+				lk.offStreak = 0;
+				lk.forcedOffline = false;
+				attach = true;
+			} else if (power == PowerMode::Off) {
+				lk.mccsVerified = true;
+				if (++lk.offStreak >= ExplicitOffConfirmCount) {
+					lk.offStreak = 0;
+					uint32_t others = countOtherOnlineLinksLocked(i);
+					uint32_t pendingOthers = countPendingBootLinksLocked(i);
+					if (others > 0 || mode == ModeAllowLastDisplay ||
+						(mode == ModeKeepLastDisplay && pendingOthers > 0)) {
+						lk.bootProbeConfirmed = true;
+						lk.poweredOff = false;
+						lk.bootNextProbeMs = t + PollIntervalMs;
+						hiddenConfirmed = true;
+					} else {
+						// Last detected display while off: keep probing briefly in case another
+						// display is still pending; the deadline below will show it otherwise.
+						lk.bootNextProbeMs = t + ConfirmDelayMs;
+					}
+				} else {
+					lk.bootNextProbeMs = t + ConfirmDelayMs;
+				}
+			} else {
+				lk.offStreak = 0;
+				if (lk.bootProbeDeadlineMs != 0 && t >= lk.bootProbeDeadlineMs) {
+					lk.bootProbe = false;
+					lk.bootHidden = false;
+					lk.bootProbeDeadlineMs = 0;
+					lk.bootNextProbeMs = 0;
+					lk.forcedOffline = false;
+					attach = true;
+					timedOut = true;
+				} else {
+					lk.bootNextProbeMs = t + ConfirmDelayMs;
+				}
+			}
+		}
+		IOSimpleLockUnlock(stateLock);
+
+		if (attach) {
+			if (timedOut)
+				SYSLOG("rad", "radhdmipwr: link %u boot DDC/CI probe timed out, showing link", i);
+			else
+				SYSLOG("rad", "radhdmipwr: link %u display powered on, attaching", i);
+			setLinkOffline(i, false);
+		} else if (hiddenConfirmed) {
+			SYSLOG("rad", "radhdmipwr: link %u display powered off at boot, hiding", i);
+			nextDelayMs = min(nextDelayMs, PollIntervalMs);
+		} else {
+			// First off reply needs one quick re-check; malformed/missing replies are retried fast.
+			nextDelayMs = min(nextDelayMs, ConfirmDelayMs);
+		}
+	}
+}
+
 void RADHdmiPower::poll() {
 	// Runs on the interrupt manager work loop with its gate closed, serialised with hot plug handling.
 	uint64_t t = nowMs();
 
 	IOSimpleLockLock(stateLock);
+	if (timerDeadlineMs != 0 && timerDeadlineMs <= t + 1)
+		timerDeadlineMs = 0;
 	bool canRun = active && interruptManager && !multipleControllers && !controllerSleeping;
 	bool hasController = controller != nullptr;
 	uint64_t bootDoneMs = startMs + BootGraceMs;
@@ -308,12 +556,61 @@ void RADHdmiPower::poll() {
 	if (!canRun)
 		return;
 
-	if (!hasController || t < bootDoneMs) {
+	if (!hasController) {
 		scheduleNextPoll(PollIntervalMs);
 		return;
 	}
 
 	uint32_t nextDelayMs = PollIntervalMs;
+
+	if (t < bootDoneMs) {
+		pollBootProbe(t, nextDelayMs);
+		scheduleNextPoll(nextDelayMs);
+		return;
+	}
+
+	// Boot grace is over: hand confirmed hidden links to the regular detached polling loop.
+	// Probes started near the end of the boot window may run until their own deadline.
+	bool anyUnconfirmedProbe = false;
+	for (uint32_t i = 0; i < MaxLinks; i++) {
+		auto &lk = links[i];
+		bool attach = false;
+		IOSimpleLockLock(stateLock);
+		if (lk.link && lk.bootProbe) {
+			if (lk.bootProbeConfirmed && lk.bootHidden && lk.forcedOffline) {
+				lk.bootProbe = false;
+				lk.bootHidden = false;
+				lk.bootProbeConfirmed = false;
+				lk.bootProbeDeadlineMs = 0;
+				lk.bootNextProbeMs = 0;
+				lk.pendingRead = false;
+			} else if (!lk.bootProbeConfirmed &&
+				(lk.bootProbeDeadlineMs == 0 || t < lk.bootProbeDeadlineMs)) {
+				anyUnconfirmedProbe = true;
+			} else {
+				lk.bootProbe = false;
+				lk.bootHidden = false;
+				lk.bootProbeConfirmed = false;
+				lk.bootProbeDeadlineMs = 0;
+				lk.bootNextProbeMs = 0;
+				lk.pendingRead = false;
+				lk.offStreak = 0;
+				lk.forcedOffline = false;
+				attach = true;
+			}
+		}
+		IOSimpleLockUnlock(stateLock);
+		if (attach) {
+			SYSLOG("rad", "radhdmipwr: link %u boot probe unfinished, showing link", i);
+			setLinkOffline(i, false);
+		}
+	}
+
+	if (anyUnconfirmedProbe) {
+		pollBootProbe(t, nextDelayMs);
+		scheduleNextPoll(nextDelayMs);
+		return;
+	}
 
 	// Phase 1: Finish pending single-display relinks first. They must complete even if the
 	// display was the only one and every framebuffer went offline together with it.
@@ -665,6 +962,7 @@ IOReturn RADHdmiPower::wrapStartInterrupts(void *manager, IOWorkLoop *workLoop) 
 		callback->pollTimer = timer;
 		callback->startMs = t;
 		callback->controllerSleeping = false;
+		callback->timerDeadlineMs = 0;
 		attached = true;
 	}
 	IOSimpleLockUnlock(callback->stateLock);
@@ -675,7 +973,7 @@ IOReturn RADHdmiPower::wrapStartInterrupts(void *manager, IOWorkLoop *workLoop) 
 		return ret;
 	}
 
-	timer->setTimeoutMS(BootGraceMs);
+	callback->scheduleNextPoll(FastProbeMs);
 	DBGLOG("rad", "radhdmipwr: poll timer started");
 	return ret;
 }
@@ -686,6 +984,7 @@ void RADHdmiPower::wrapSleepInterrupts(void *manager) {
 	IOSimpleLockLock(callback->stateLock);
 	if (manager && manager == callback->interruptManager) {
 		callback->controllerSleeping = true;
+		callback->timerDeadlineMs = 0;
 		timer = callback->pollTimer;
 	}
 	IOSimpleLockUnlock(callback->stateLock);
@@ -701,20 +1000,22 @@ void RADHdmiPower::wrapWakeInterrupts(void *manager) {
 	FunctionCast(wrapWakeInterrupts, callback->orgWakeInterrupts)(manager);
 
 	uint64_t t = nowMs();
-	IOTimerEventSource *timer = nullptr;
+	bool reschedule = false;
 
 	IOSimpleLockLock(callback->stateLock);
 	if (manager && manager == callback->interruptManager) {
 		callback->controllerSleeping = false;
 		if (t + WakeGraceMs > callback->wakeGraceUntilMs)
 			callback->wakeGraceUntilMs = t + WakeGraceMs;
-		if (callback->active && !callback->multipleControllers)
-			timer = callback->pollTimer;
+		if (callback->active && !callback->multipleControllers) {
+			callback->timerDeadlineMs = 0;
+			reschedule = true;
+		}
 	}
 	IOSimpleLockUnlock(callback->stateLock);
 
-	if (timer)
-		timer->setTimeoutMS(WakeGraceMs);
+	if (reschedule)
+		callback->scheduleNextPoll(WakeGraceMs);
 }
 
 void RADHdmiPower::wrapHandleHotPlug(void *manager, uint32_t hpdSource, uint32_t reason) {
@@ -813,26 +1114,83 @@ int32_t RADHdmiPower::wrapDetectLink(void *link, uint32_t reason, void *status) 
 	bool nowHdmi = nowOnline && (callback->orgLinkGetConnectedSignal(link) == SignalTypeHdmi);
 	uint64_t t = nowMs();
 	bool logTracking = false;
+	bool bootHide = false;
 
 	IOSimpleLockLock(callback->stateLock);
 	if (lk.link == link) {
-		bool wasOnline = lk.online;
-		lk.online = nowOnline;
-		if (nowOnline) {
-			// Displays may briefly report standby while the link is being brought up.
-			if (!wasOnline)
-				lk.settleUntilMs = t + SettleMs;
-			if (nowHdmi != lk.isHdmi) {
-				lk.isHdmi = nowHdmi;
-				resetDdcStateLocked(lk);
-				logTracking = nowHdmi;
-			}
+		bool bootWindow = callback->startMs == 0 || t < callback->startMs + BootGraceMs;
+		if (nowOnline && nowHdmi && bootWindow && callback->controller != nullptr &&
+			!lk.bootHideTried && !lk.mccsVerified) {
+			// Keep this link hidden from the caller until its power state is known. Running the
+			// original detection again under the ignore attribute makes it report disconnected
+			// before WindowServer ever sees the display.
+			lk.bootHideTried = true;
+			lk.bootProbe = true;
+			lk.bootHidden = true;
+			lk.bootProbeConfirmed = false;
+			lk.bootProbeDeadlineMs = 0;
+			lk.bootNextProbeMs = 0;
+			lk.isHdmi = true;
+			lk.online = false;
+			lk.forcedOffline = true;
+			lk.relinkAtMs = 0;
+			lk.offStreak = 0;
+			lk.pendingRead = false;
+			lk.probeFailures = 0;
+			lk.nextProbeMs = 0;
+			bootHide = true;
 		} else {
-			// A real disconnect, the next display on this connector may not support DDC/CI at all.
-			resetDdcStateLocked(lk);
+			bool wasOnline = lk.online;
+			lk.online = nowOnline;
+			if (nowOnline) {
+				// Displays may briefly report standby while the link is being brought up.
+				if (!wasOnline)
+					lk.settleUntilMs = t + SettleMs;
+				if (nowHdmi != lk.isHdmi) {
+					lk.isHdmi = nowHdmi;
+					resetDdcStateLocked(lk);
+					logTracking = nowHdmi;
+				}
+			} else {
+				// A real disconnect, the next display on this connector may not support DDC/CI at all.
+				resetDdcStateLocked(lk);
+				lk.bootHideTried = false;
+			}
 		}
 	}
 	IOSimpleLockUnlock(callback->stateLock);
+
+	if (bootHide) {
+		bool ignored = callback->orgLinkSetAttribute(link, LinkAttributeIgnore, 1) == kIOReturnSuccess &&
+			callback->orgLinkIsIgnored(link);
+		if (ignored) {
+			int32_t hiddenRet = org(link, reason, status);
+			callback->orgLinkSetAttribute(link, LinkAttributeIgnore, 0);
+			IOSimpleLockLock(callback->stateLock);
+			if (lk.link == link)
+				lk.online = false;
+			IOSimpleLockUnlock(callback->stateLock);
+			callback->scheduleNextPoll(FastProbeMs);
+			DBGLOG("rad", "radhdmipwr: hiding link %u at boot until power state is known", linkIndex);
+			return hiddenRet;
+		}
+
+		callback->orgLinkSetAttribute(link, LinkAttributeIgnore, 0);
+		IOSimpleLockLock(callback->stateLock);
+		if (lk.link == link && lk.bootHidden) {
+			lk.bootProbe = false;
+			lk.bootHidden = false;
+			lk.bootProbeDeadlineMs = 0;
+			lk.bootNextProbeMs = 0;
+			lk.forcedOffline = false;
+			lk.online = nowOnline;
+			lk.isHdmi = nowHdmi;
+			lk.settleUntilMs = t + SettleMs;
+		}
+		IOSimpleLockUnlock(callback->stateLock);
+		SYSLOG("rad", "radhdmipwr: link %u cannot be ignored, not hiding at boot", linkIndex);
+		return ret;
+	}
 
 	if (logTracking)
 		DBGLOG("rad", "radhdmipwr: tracking HDMI display on link %u hpd %u", linkIndex, hpdSource);
