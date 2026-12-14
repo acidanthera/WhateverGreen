@@ -20,13 +20,17 @@
  *  Many HDMI displays keep pin 18 (+5V) and HPD asserted while soft-powered off, so the
  *  EDID stays readable and AMDRadeonX6000Framebuffer never sees a disconnect. The driver
  *  then keeps the dead link configured, retries DDC/HDCP/AGDC I2C transfers for seconds
- *  (stalling the GPU work loop), and often fails to light the display up again once it
- *  is powered back on.
+ *  (stalling the GPU work loop), and often leaves the display black once it is powered back
+ *  on (e.g. its HDMI 2.0 scrambling state is lost until the link is retrained).
  *
  *  When enabled with radhdmipwr, the power state of connected HDMI displays is polled via
- *  VESA DDC/CI (VCP 0xD6, Power Mode). A display reporting standby/off is detached through
- *  the driver's own hot plug path (the link is marked as ignored for the duration of the
- *  link detection), and re-attached the same way once the display reports power on.
+ *  VESA DDC/CI (VCP 0xD6, Power Mode):
+ *  - When another display is online (or in radhdmipwr=2), a display reporting power off is
+ *    detached through the driver's own hot plug path (marked ignored for link detection) and
+ *    re-attached the same way once it reports power on.
+ *  - When it is the last online display in radhdmipwr=1, the link stays attached while off
+ *    so macOS does not drop to zero displays, and is run through a brief hot plug relink
+ *    once the display reports power on again.
  *  Failing HDCP and AGDC I2C transfers are additionally rate limited.
  *
  *  Only exported AMDRadeonX6000Framebuffer methods are used: link state comes from AmdLink,
@@ -103,15 +107,25 @@ private:
 	/**
 	 *  Timings in milliseconds
 	 */
-	static constexpr uint32_t BootGraceMs     = 10000;
-	static constexpr uint32_t WakeGraceMs     = 4000;
-	static constexpr uint32_t PollIntervalMs  = 1500;
-	static constexpr uint32_t MccsReadDelayMs = 50;
-	static constexpr uint32_t ConfirmDelayMs  = 300;
-	static constexpr uint32_t FastProbeMs     = 150;
-	static constexpr uint64_t BreakerWindowMs = 300;
-	static constexpr uint64_t BreakerTripMs   = 1500;
+	static constexpr uint32_t BootGraceMs      = 10000;
+	static constexpr uint32_t WakeGraceMs      = 4000;
+	static constexpr uint32_t PollIntervalMs   = 1000;
+	static constexpr uint32_t MccsReadDelayMs  = 50;
+	static constexpr uint32_t ConfirmDelayMs   = 150;
+	static constexpr uint32_t FastProbeMs      = 150;
+	static constexpr uint32_t RelinkHoldMs     = 1500;
+	static constexpr uint64_t SettleMs         = 8000;
+	static constexpr uint64_t BreakerWindowMs  = 300;
+	static constexpr uint64_t BreakerTripMs    = 1500;
 	static constexpr uint32_t BreakerThreshold = 3;
+
+	/**
+	 *  Consecutive off results required before a display is considered powered off.
+	 *  A checksum-validated VCP 0xD6 off reply only needs one quick re-check, whereas
+	 *  bare I2C NACKs require an extra retry to tolerate transient bus contention.
+	 */
+	static constexpr uint32_t ExplicitOffConfirmCount = 2;
+	static constexpr uint32_t NoResponseConfirmCount  = 3;
 
 	/**
 	 *  Links that never answered DDC/CI (dummy plugs, displays with DDC/CI disabled) are only
@@ -140,12 +154,15 @@ private:
 		uint32_t hpdSource {0};
 		bool isHdmi {false};
 		bool online {false};
+		bool poweredOff {false};
 		bool forcedOffline {false};
 		bool mccsVerified {false};
 		bool pendingRead {false};
 		uint32_t offStreak {0};
 		uint32_t probeFailures {0};
 		uint64_t nextProbeMs {0};
+		uint64_t settleUntilMs {0};
+		uint64_t relinkAtMs {0};
 	};
 
 	/**
@@ -177,9 +194,9 @@ private:
 	bool active {false};
 
 	/**
-	 *  Protects the state shared with HDCP, AGDC and power management threads:
-	 *  framebuffers, wakeGraceUntilMs, allFramebuffersAsleep and the breakers.
-	 *  Never held while calling into the driver or logging.
+	 *  Protects all mutable runtime state shared across the interrupt work loop,
+	 *  display detection, HDCP, AGDC, and power management threads.
+	 *  Never held while calling into the driver, scheduling timers, or logging.
 	 */
 	IOSimpleLock *stateLock {nullptr};
 
@@ -188,6 +205,7 @@ private:
 	 */
 	void *controller {nullptr};
 	bool multipleControllers {false};
+	bool controllerSleeping {false};
 	void *interruptManager {nullptr};
 	IOTimerEventSource *pollTimer {nullptr};
 
@@ -237,6 +255,8 @@ private:
 	 */
 	mach_vm_address_t orgControllerCreateHdcpServices {};
 	mach_vm_address_t orgStartInterrupts {};
+	mach_vm_address_t orgSleepInterrupts {};
+	mach_vm_address_t orgWakeInterrupts {};
 	mach_vm_address_t orgHandleHotPlug {};
 	mach_vm_address_t orgDetectLink {};
 	mach_vm_address_t orgDoPowerStateChange {};
@@ -249,6 +269,8 @@ private:
 	 */
 	static IOReturn wrapControllerCreateHdcpServices(void *controller);
 	static IOReturn wrapStartInterrupts(void *manager, IOWorkLoop *workLoop);
+	static void wrapSleepInterrupts(void *manager);
+	static void wrapWakeInterrupts(void *manager);
 	static void wrapHandleHotPlug(void *manager, uint32_t hpdSource, uint32_t reason);
 	static int32_t wrapDetectLink(void *link, uint32_t reason, void *status);
 	static IOReturn wrapDoPowerStateChange(void *framebuffer, uint32_t state);
@@ -266,20 +288,20 @@ private:
 	 */
 	static uint64_t nowMs();
 	static bool isInstanceOf(const void *object, const OSMetaClass *metaClass);
-	void *hdcpProxyFor(TrackedLink &lk);
-	IOReturn sendPowerModeRequest(TrackedLink &lk);
-	PowerMode readPowerModeReply(TrackedLink &lk, uint8_t &value);
+	void *hdcpProxyFor(uint32_t linkIndex, void *link);
+	IOReturn sendPowerModeRequest(uint32_t linkIndex, void *link);
+	PowerMode readPowerModeReply(uint32_t linkIndex, void *link, uint8_t &value);
 	bool anyFramebufferAwakeLocked() const;
-	uint32_t countOtherOnlineLinks(uint32_t linkIndex) const;
+	uint32_t countOtherOnlineLinksLocked(uint32_t linkIndex) const;
 	void scheduleNextPoll(uint32_t delayMs);
-	static void resetDdcState(TrackedLink &lk);
-	static void recordProbeFailure(TrackedLink &lk, uint32_t linkIndex, uint64_t now);
-	void resetBreakers();
-	void setLinkOffline(uint32_t linkIndex, bool offline);
+	static void resetDdcStateLocked(TrackedLink &lk);
+	static bool recordProbeFailureLocked(TrackedLink &lk, uint64_t now);
+	void resetBreakersLocked();
+	void setLinkOffline(uint32_t linkIndex, bool offline, uint64_t relinkAtMs = 0);
 	void poll();
 	Breaker *hdcpBreakerForLocked(void *proxy);
-	bool breakerAllows(Breaker &breaker);
-	void breakerRecord(Breaker &breaker, IOReturn result, const char *name);
+	static bool breakerAllowsLocked(const Breaker &breaker, uint64_t now);
+	static bool breakerRecordLocked(Breaker &breaker, IOReturn result, uint64_t now);
 };
 
 #endif /* kern_rad_hdmi_hpp */
