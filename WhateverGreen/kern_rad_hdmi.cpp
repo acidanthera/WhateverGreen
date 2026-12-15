@@ -439,6 +439,7 @@ void RADHdmiPower::pollBootProbe(uint64_t t, uint32_t &nextDelayMs) {
 					lk.bootNextProbeMs = 0;
 					lk.offStreak = 0;
 					lk.pendingRead = false;
+					lk.poweredOff = lk.mccsVerified;
 					lk.forcedOffline = false;
 					attach = true;
 				}
@@ -513,6 +514,7 @@ void RADHdmiPower::pollBootProbe(uint64_t t, uint32_t &nextDelayMs) {
 					lk.bootHidden = false;
 					lk.bootProbeDeadlineMs = 0;
 					lk.bootNextProbeMs = 0;
+					lk.poweredOff = lk.mccsVerified;
 					lk.forcedOffline = false;
 					attach = true;
 					timedOut = true;
@@ -595,6 +597,7 @@ void RADHdmiPower::poll() {
 				lk.bootNextProbeMs = 0;
 				lk.pendingRead = false;
 				lk.offStreak = 0;
+				lk.poweredOff = lk.mccsVerified;
 				lk.forcedOffline = false;
 				attach = true;
 			}
@@ -1005,6 +1008,9 @@ void RADHdmiPower::wrapWakeInterrupts(void *manager) {
 	IOSimpleLockLock(callback->stateLock);
 	if (manager && manager == callback->interruptManager) {
 		callback->controllerSleeping = false;
+		// A reply requested before sleep is stale now.
+		for (auto &lk : callback->links)
+			lk.pendingRead = false;
 		if (t + WakeGraceMs > callback->wakeGraceUntilMs)
 			callback->wakeGraceUntilMs = t + WakeGraceMs;
 		if (callback->active && !callback->multipleControllers) {
