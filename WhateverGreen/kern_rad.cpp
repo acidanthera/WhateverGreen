@@ -99,7 +99,10 @@ void RAD::init(bool enableNavi10Bkl) {
 			lilu.onKextLoadForce(&kextRadeonLegacyFramebuffer);
 	}
 	
-	if (enableNavi10Bkl) {
+	enableNavi10Backlight = enableNavi10Bkl;
+	hdmiPower.init();
+
+	if (enableNavi10Backlight || hdmiPower.isEnabled()) {
 		lilu.onKextLoadForce(&kextRadeonX6000Framebuffer);
 	}
 
@@ -309,20 +312,24 @@ IOReturn RAD::wrapAMDRadeonX6000AmdRadeonFramebufferGetAttribute(IOService *fram
 
 bool RAD::processKext(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
 	if (kextRadeonX6000Framebuffer.loadIndex == index) {
-		KernelPatcher::RouteRequest requests[] = {
-			{"_dce_panel_cntl_hw_init", wrapDcePanelCntlHwInit, orgDcePanelCntlHwInit},
-			{"__ZN35AMDRadeonX6000_AmdRadeonFramebuffer25setAttributeForConnectionEijm", wrapAMDRadeonX6000AmdRadeonFramebufferSetAttribute, orgAMDRadeonX6000AmdRadeonFramebufferSetAttribute},
-			{"__ZN35AMDRadeonX6000_AmdRadeonFramebuffer25getAttributeForConnectionEijPm", wrapAMDRadeonX6000AmdRadeonFramebufferGetAttribute, orgAMDRadeonX6000AmdRadeonFramebufferGetAttribute},
-		};
+		if (enableNavi10Backlight) {
+			KernelPatcher::RouteRequest requests[] = {
+				{"_dce_panel_cntl_hw_init", wrapDcePanelCntlHwInit, orgDcePanelCntlHwInit},
+				{"__ZN35AMDRadeonX6000_AmdRadeonFramebuffer25setAttributeForConnectionEijm", wrapAMDRadeonX6000AmdRadeonFramebufferSetAttribute, orgAMDRadeonX6000AmdRadeonFramebufferSetAttribute},
+				{"__ZN35AMDRadeonX6000_AmdRadeonFramebuffer25getAttributeForConnectionEijPm", wrapAMDRadeonX6000AmdRadeonFramebufferGetAttribute, orgAMDRadeonX6000AmdRadeonFramebufferGetAttribute},
+			};
 
-		if (!patcher.routeMultiple(index, requests, address, size, true, true))
-			SYSLOG("igfx", "Failed to route redeon x6000 gpu tracing.");
-		
-		orgDceDriverSetBacklight = reinterpret_cast<t_DceDriverSetBacklight>(patcher.solveSymbol(index, "_dce_driver_set_backlight"));
-		if (patcher.getError() != KernelPatcher::Error::NoError) {
-			SYSLOG("igfx", "failed to resolve _dce_driver_set_backlight");
-			patcher.clearError();
+			if (!patcher.routeMultiple(index, requests, address, size, true, true))
+				SYSLOG("igfx", "Failed to route redeon x6000 gpu tracing.");
+
+			orgDceDriverSetBacklight = reinterpret_cast<t_DceDriverSetBacklight>(patcher.solveSymbol(index, "_dce_driver_set_backlight"));
+			if (patcher.getError() != KernelPatcher::Error::NoError) {
+				SYSLOG("igfx", "failed to resolve _dce_driver_set_backlight");
+				patcher.clearError();
+			}
 		}
+
+		hdmiPower.processFramebuffer(patcher, index, address, size);
 	}
 	
 	if (kextRadeonFramebuffer.loadIndex == index) {

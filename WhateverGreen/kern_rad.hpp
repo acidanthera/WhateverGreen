@@ -15,6 +15,7 @@
 #include "kern_agdc.hpp"
 #include "kern_atom.hpp"
 #include "kern_con.hpp"
+#include "kern_rad_hdmi.hpp"
 
 class RAD {
 public:
@@ -319,6 +320,16 @@ private:
 	 *  Enable gva decoding and encoding support
 	 */
 	bool enableGvaSupport {false};
+
+	/**
+	 *  Enable AMD Navi10 backlight hooks in AMDRadeonX6000Framebuffer
+	 */
+	bool enableNavi10Backlight {false};
+
+	/**
+	 *  HDMI display power state tracking for AMDRadeonX6000Framebuffer
+	 */
+	RADHdmiPower hdmiPower;
 
 	/**
 	 *  Boot ATI/AMD graphics without acceleration

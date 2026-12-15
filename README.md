@@ -69,6 +69,7 @@ Read [FAQs](./Manual/) and avoid asking any questions. No support is provided fo
 | `-radcodec` 		| N/A 	| Force the spoofed PID to be used in AMDRadeonVADriver 	|
 | `-raddvi` 		  | N/A 	| Enable DVI transmitter correction (required for 290X, 370, etc.) 	|
 | `-radvesa` 		  | N/A 	| Disable ATI/AMD video acceleration completely 	|
+| `radhdmipwr=1` 	  | N/A 	| Track HDMI display power over DDC/CI on AMDRadeonX6000Framebuffer (macOS 26) for displays that keep HPD asserted while powered off: detach while off when another display is online, or relink on power on if it is the last online display (`radhdmipwr=2` allows detaching the last display too) 	|
 | `radpg=15` 		  | N/A 	| Disable several power-gating modes (see [FAQ Radeon](./Manual/FAQ.Radeon.en.md), required for Cape Verde GPUs: Radeon HD 7730/7750/7770/R7 250/R7 250X) 	|
 
 ##### Board-id
