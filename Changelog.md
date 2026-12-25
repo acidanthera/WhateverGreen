@@ -2,6 +2,7 @@
 =======================
 #### v1.7.2
 - Added force modeset for eDP displays on Haswell via igfxhswpf=1, thx @Ampernic
+- Enabled the workaround for rare force wake timeout panics on Intel CML
 
 #### v1.7.1
 - Added support for routing IOReg getProperty in other kexts
