@@ -133,6 +133,7 @@ void IGFX::init() {
 			// See: https://github.com/torvalds/linux/blob/135c5504a600ff9b06e321694fbcac78a9530cd4/drivers/gpu/drm/i915/intel_mocs.c#L181
 			modForceCompleteModeset.supported = modForceCompleteModeset.enabled = true;
 			modRPSControlPatch.available = true;
+			modForceWakeWorkaround.enabled = true;
 			modTypeCCheckDisabler.enabled = true;
 			modBlackScreenFix.available = true;
 			break;

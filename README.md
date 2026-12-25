@@ -30,7 +30,7 @@ WhateverGreen
 - Allows non-supported cards to use HW video encoder (`-radcodec`)
 - Fixes choppy video playback on Intel Kaby Lake and newer.
 - Fixes black screen on Intel HD since 10.15.5.
-- Adds workaround for rare force wake timeout panics on Intel KBL and CFL.
+- Adds workaround for rare force wake timeout panics on Intel KBL, CFL and CML.
 - Supports all valid Core Display Clock (CDCLK) freqencies on Intel ICL platforms.
 - Fixes the kernel panic caused by an incorrectly calculated amount of DVMT pre-allocated memory on Intel ICL platforms.
 - Makes brightness transitions smoother on Intel IVB+ platforms.
